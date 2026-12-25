@@ -39,12 +39,30 @@ jobs:
             git show FETCH_HEAD:report.json > /tmp/prev-report.json || true
           fi
 
+      - name: Provider's last good listings
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/provider-cache
+          key: strong8k-provider-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: strong8k-provider-
+
       - name: Build guide
+        id: build
         env:
           STRONG8K_M3U_URL: ${{ secrets.STRONG8K_M3U_URL }}
           STRONG8K_XMLTV_URL: ${{ secrets.STRONG8K_XMLTV_URL }}
           STRONG8K_DAYS: ${{ vars.STRONG8K_DAYS || '3' }}
-        run: python strong8k/build.py --out /tmp/guide --previous-report /tmp/prev-report.json
+        run: |
+          python strong8k/build.py --out /tmp/guide --previous-report /tmp/prev-report.json \
+            --provider-cache /tmp/provider-cache/provider.xml.gz
+          python -c "import json;r=json.load(open('/tmp/guide/report.json'));print('saved=' + str(bool(r.get('provider_saved'))).lower())" >> "$GITHUB_OUTPUT"
+
+      - name: Save the provider's listings
+        if: steps.build.outputs.saved == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/provider-cache
+          key: strong8k-provider-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Publish to the strong8k-guide branch
         run: |

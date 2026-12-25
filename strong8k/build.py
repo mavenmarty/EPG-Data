@@ -43,6 +43,8 @@ UA = os.environ.get("STRONG8K_USER_AGENT") or (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
 THIN = dt.timedelta(hours=12)       # provider guide ending sooner than this = gap
+PROVIDER_OUTAGE = 0.5               # fewer channels than this share of the saved listings = outage
+KEEP_AHEAD = dt.timedelta(days=8)   # listings saved from a good provider guide, for its outages
 MAX_GZ_BYTES = 95 * 1024 * 1024     # GitHub refuses files over 100 MB
 
 ATTR_RE = re.compile(r'([\w-]+)="([^"]*)"')
@@ -347,7 +349,9 @@ def in_window(el, lo, hi):
     return stop
 
 
-def take_provider(path: Path, wanted: dict[str, dict], spool: Spool, lo, hi):
+def take_provider(path: Path, wanted: dict[str, dict], spool: Spool, lo, hi,
+                  keep: Spool | None = None, keep_hi=None):
+    """The provider's programmes from lo to hi; into `keep` too, but up to keep_hi."""
     lower = {k.lower(): k for k in wanted}
     seen = set()
     for tag, el in iter_xmltv(path):
@@ -356,14 +360,29 @@ def take_provider(path: Path, wanted: dict[str, dict], spool: Spool, lo, hi):
         cid = lower.get((el.get("channel") or "").lower())
         if not cid:
             continue
-        stop = in_window(el, lo, hi)
+        stop = in_window(el, lo, max(hi, keep_hi) if keep else hi)
         if stop is None:
             continue
         key = (cid, el.get("start"))
         if key in seen:
             continue
         seen.add(key)
-        spool.add(cid, el, stop)
+        if keep:
+            keep.add(cid, el, stop)
+        if in_window(el, lo, hi) is not None:
+            spool.add(cid, el, stop)
+
+
+def save_listings(spool: Spool, out: Path):
+    """A closed spool as a small XMLTV file. Replaced in one step, so a stopped run can't leave half a file."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    part = out.with_name(out.name + ".part")
+    with gzip.open(part, "wb") as g, open(spool.path, "rb") as f:
+        g.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<tv>\n')
+        for line in f:
+            g.write(line.partition(b"\t")[2])
+        g.write(b"</tv>\n")
+    part.replace(out)
 
 
 def match_index(gaps: dict[str, dict], src_country: str | None):
@@ -578,6 +597,9 @@ def main(argv=None) -> int:
     ap.add_argument("--adult", default=str(HERE.parent / "public" / "guide.xml.gz"),
                     help="Filmweb adult guide to match adult channels against by name")
     ap.add_argument("--previous-report", help="report.json of the last run (outage guard)")
+    ap.add_argument("--provider-cache",
+                    help="file with the provider's last good listings: used when its guide comes "
+                         "back empty or mostly empty, and replaced after a good download")
     ap.add_argument("--min-ratio", type=float, default=0.5,
                     help="refuse to publish if programmes drop below this share of last run")
     a = ap.parse_args(argv)
@@ -615,21 +637,44 @@ def main(argv=None) -> int:
 
         parts: list[tuple[Spool, set[str]]] = []
         prov = Spool(tmp / "provider.spool")
+        fresh = Spool(tmp / "provider-keep.spool")
         prov_src = a.provider or (provider_guide_url(m3u_src, header_tvg)
                                   if m3u_src.startswith("http") else None)
         if prov_src:
             log("Provider guide")
             try:
                 take_provider(fetch_to_file(prov_src, tmp / "provider.xml", "provider guide"),
-                              channels, prov, lo, hi)
+                              channels, prov, lo, hi, fresh, now + KEEP_AHEAD)
             except (RuntimeError, etree.XMLSyntaxError) as e:
                 log(f"  ! provider guide skipped: {e}")
                 report["provider_error"] = str(e)
         prov.close()
+        fresh.close()
 
         horizon = now + THIN
         good = {c for c in prov.count if prov.last_stop[c] >= horizon}
-        gaps = {c: channels[c] for c in channels if c not in good}
+        kept_ids: set[str] = set()
+        if a.provider_cache:
+            # The provider sometimes answers normally with a guide that has no listings (Dec 8 and 25, 2026).
+            cache = Path(a.provider_cache)
+            last = Spool(tmp / "provider-last.spool")
+            if cache.exists():
+                try:
+                    take_provider(cache, channels, last, lo, hi)
+                except (OSError, EOFError, etree.XMLSyntaxError) as e:
+                    log(f"  ! saved listings skipped: {type(e).__name__}")
+            last.close()
+            had = {c for c in last.count if last.last_stop[c] >= horizon}
+            if len(good) < len(had) * PROVIDER_OUTAGE:
+                kept_ids = had - good
+                parts.append((last, kept_ids))
+                log(f"  provider guide has only {len(good)} channels; "
+                    f"using its last good listings for {len(kept_ids)} more")
+            elif good:
+                save_listings(fresh, cache)
+                report["provider_saved"] = True
+            report["provider_kept"] = len(kept_ids)
+        gaps = {c: channels[c] for c in channels if c not in good and c not in kept_ids}
         log(f"  provider covers {len(good)}; {len(gaps)} empty or short")
         report.update(provider_channels=len(good),
                       provider_short=len([c for c in prov.count if c not in good]))
@@ -695,7 +740,7 @@ def main(argv=None) -> int:
             report["events"] = est
 
         # provider programmes for every channel it has, unless a public guide replaced it
-        parts.insert(0, (prov, {c for c in prov.count if c not in filled}))
+        parts.insert(0, (prov, {c for c in prov.count if c not in filled and c not in kept_ids}))
         gz = out / "guide.xml.gz"
         kept = write_guide(gz, channels, parts)
         total = sum(sp.count.get(c, 0) for sp, ids in parts for c in ids)

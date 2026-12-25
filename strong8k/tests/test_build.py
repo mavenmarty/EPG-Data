@@ -66,6 +66,42 @@ def test_outage_guard_keeps_previous_guide(tmp_path):
     assert rc == 1
 
 
+def titles(out):
+    t = etree.parse(gzip.open(out / "guide.xml.gz"))
+    return Counter((p.get("channel"), p.findtext("title")) for p in t.findall("programme"))
+
+
+def test_empty_provider_guide_uses_its_last_good_listings(tmp_path):
+    cache = tmp_path / "cache" / "p.xml.gz"
+    keep = ("--provider-cache", str(cache))
+    rc, out = run(tmp_path, keep)
+    assert rc == 0 and json.loads((out / "report.json").read_text())["provider_saved"]
+    good, saved = titles(out), cache.read_bytes()
+
+    empty = tmp_path / "empty.xml"
+    empty.write_text('<?xml version="1.0"?><tv><channel id="ESPN.us"/></tv>')
+    for _ in range(2):  # two bad runs in a row
+        rc, out = run(tmp_path, (*keep, "--provider", str(empty)))
+        rep = json.loads((out / "report.json").read_text())
+        assert rc == 0
+        assert titles(out) == good
+        assert rep["provider_channels"] == 0 and rep["provider_kept"] == 1
+        assert "provider_saved" not in rep
+        assert cache.read_bytes() == saved  # a bad guide never replaces the good one
+
+    rc, out = run(tmp_path, keep)           # the provider is back
+    rep = json.loads((out / "report.json").read_text())
+    assert rep["provider_saved"] and rep["provider_kept"] == 0
+
+
+def test_damaged_saved_listings_do_not_stop_the_build(tmp_path):
+    cache = tmp_path / "p.xml.gz"
+    cache.write_bytes(b"\x1f\x8bnot gzip")
+    rc, out = run(tmp_path, ("--provider-cache", str(cache)))
+    assert rc == 0
+    assert ("ESPN.us", "prov") in titles(out)
+
+
 def test_guide_url_from_m3u_login():
     url = build.provider_guide_url(
         "http://h.example:8080/get.php?username=u&password=p&type=m3u_plus&output=ts", None)

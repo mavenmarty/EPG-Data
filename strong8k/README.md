@@ -58,6 +58,10 @@ The login is masked in the logs and never written to the repo.
 - No guide is published if it comes out empty, is over 95 MB, or has less than half
   the programmes of the last published one (provider outage). The previous guide stays
   up and the run is marked failed.
+- The provider sometimes answers normally with a guide that has no listings. Each good
+  download is saved (GitHub Actions cache, up to 8 days ahead); when a guide has fewer
+  than half the channels of the saved one, the saved listings fill in. `report.json` →
+  `provider_kept` is how many channels used them. A bad guide never replaces the saved one.
 - If the provider refuses GitHub's servers, the run log says which step failed
   (HTTP code only).
 
